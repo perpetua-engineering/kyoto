@@ -98,6 +98,9 @@ pub(crate) struct PeerMap {
     db: Arc<Mutex<AddressBook>>,
     connector: ConnectionType,
     whitelist: Whitelist,
+    preferred: Vec<Record>,
+    qualified: Vec<Record>,
+    seeded: bool,
     dialog: Arc<Dialog>,
     timeout_config: PeerTimeoutConfig,
 }
@@ -126,6 +129,9 @@ impl PeerMap {
             db: Arc::new(Mutex::new(AddressBook::new())),
             connector: connection_type,
             whitelist,
+            preferred: vec![],
+            qualified: vec![],
+            seeded: false,
             dialog,
             timeout_config,
         }
@@ -149,9 +155,120 @@ impl PeerMap {
         self.whitelist.push(peer);
     }
 
+    pub(crate) fn prefer(&mut self, hints: Vec<std::net::SocketAddr>) {
+        self.preferred = hints
+            .into_iter()
+            .take(8)
+            .map(|socket| {
+                let addr = match socket.ip() {
+                    IpAddr::V4(ip) => AddrV2::Ipv4(ip),
+                    IpAddr::V6(ip) => AddrV2::Ipv6(ip),
+                };
+                Record::new_from_dns(addr, socket.port())
+            })
+            .collect();
+    }
+
+    pub(crate) fn contributor(&self, id: PeerId) -> Option<std::net::SocketAddr> {
+        let record = self.record(id)?;
+        let flags = record.service_flags();
+        if !flags.has(ServiceFlags::COMPACT_FILTERS) || !flags.has(ServiceFlags::NETWORK) {
+            return None;
+        }
+        let (addr, port) = record.network_addr();
+        let ip = match addr {
+            AddrV2::Ipv4(ip) => IpAddr::V4(ip),
+            AddrV2::Ipv6(ip) => IpAddr::V6(ip),
+            _ => return None,
+        };
+        Some(std::net::SocketAddr::new(ip, port))
+    }
+
+    // Race sockets only. A loser never acquires a peer ID or a vote.
+    pub(crate) async fn race(&mut self) -> Option<Result<(), PeerError>> {
+        let mut batch = Vec::new();
+        let mut seen = HashSet::new();
+        for peer in self.map.values() {
+            seen.insert(peer.record.network_addr().0);
+        }
+        while let Some(record) = self.preferred.pop() {
+            if seen.insert(record.network_addr().0) {
+                batch.push(record);
+            }
+            if batch.len() == 3 {
+                break;
+            }
+        }
+        let warm = !batch.is_empty();
+        if !warm {
+            for _ in 0..12 {
+                let Some(record) = self.next_peer().await else {
+                    break;
+                };
+                let (addr, _) = record.network_addr();
+                if !self.connector.can_connect(&addr) {
+                    self.db.lock().await.failed(&record);
+                    continue;
+                }
+                let flags = record.service_flags();
+                if flags != ServiceFlags::NONE
+                    && (!flags.has(ServiceFlags::NETWORK)
+                        || !flags.has(ServiceFlags::COMPACT_FILTERS))
+                {
+                    self.db.lock().await.failed(&record);
+                    continue;
+                }
+                if seen.insert(addr) {
+                    batch.push(record);
+                }
+                if batch.len() == 3 {
+                    break;
+                }
+            }
+        }
+        if batch.is_empty() {
+            self.seeded = false;
+            return None;
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        for record in &batch {
+            let record = record.clone();
+            let connector = self.connector.clone();
+            let deadline = self.timeout_config.handshake_timeout;
+            jobs.spawn(async move {
+                let (addr, port) = record.network_addr();
+                let socket = connector.connect(addr, port, deadline).await;
+                (record, socket)
+            });
+        }
+        while let Some(result) = jobs.join_next().await {
+            let Ok((record, socket)) = result else {
+                continue;
+            };
+            batch.retain(|r| r != &record);
+            match socket {
+                Ok(socket) => {
+                    drop(jobs);
+                    if warm {
+                        self.preferred.extend(batch);
+                    }
+                    return Some(
+                        self.spawn_peer(record, RelayPolicy::BlocksOnly, Some(socket))
+                            .await
+                            .map(|(id, peer)| {
+                                self.map.insert(id, peer);
+                            }),
+                    );
+                }
+                Err(_) => self.db.lock().await.failed(&record),
+            }
+        }
+        Some(Err(PeerError::ConnectionFailed))
+    }
+
     pub async fn dispatch(&mut self, loaded_peer: Record) -> Result<(), PeerError> {
         let (id, peer) = self
-            .spawn_peer(loaded_peer, RelayPolicy::BlocksOnly)
+            .spawn_peer(loaded_peer, RelayPolicy::BlocksOnly, None)
             .await?;
         self.map.insert(id, peer);
         Ok(())
@@ -177,7 +294,7 @@ impl PeerMap {
                         handle,
                         ..
                     },
-                ) = self.spawn_peer(loaded_peer, relay_policy).await?;
+                ) = self.spawn_peer(loaded_peer, relay_policy, None).await?;
                 // The connection loop is live. If it fails, it will be overridden by this function
                 // again.
                 self.gossip = GossipSubscriptionStatus::Subscribed {
@@ -200,6 +317,7 @@ impl PeerMap {
         &mut self,
         loaded_peer: Record,
         relay_policy: RelayPolicy,
+        socket: Option<tokio::net::TcpStream>,
     ) -> Result<(PeerId, ManagedPeer), PeerError> {
         let (ptx, prx) = mpsc::channel::<MainThreadMessage>(32);
         let (addr, port) = loaded_peer.network_addr();
@@ -223,10 +341,14 @@ impl PeerMap {
             self.timeout_config,
             Arc::clone(&self.tx_queue),
         );
-        let connection = self
-            .connector
-            .connect(addr, port, self.timeout_config.handshake_timeout)
-            .await;
+        let connection = match socket {
+            Some(socket) => Ok(socket),
+            None => {
+                self.connector
+                    .connect(addr, port, self.timeout_config.handshake_timeout)
+                    .await
+            }
+        };
         let connection = match connection {
             Ok(conn) => conn,
             Err(e) => {
@@ -392,10 +514,28 @@ impl PeerMap {
             .map(|peer| peer.record.network_addr())
             .collect();
         let mut db_lock = self.db.lock().await;
-        if db_lock.is_empty() {
+        if db_lock.is_empty() || !self.seeded {
+            self.seeded = true;
             crate::debug!("Bootstrapping peers with DNS");
-            let new_peers = bootstrap_dns(self.network, &self.connector)
-                .await
+            let (all, filtered) = bootstrap_dns(self.network, &self.connector).await;
+            // Prefer up to twelve distinct answers from the compact-filter
+            // seed queries. Advertisements never bypass the version check.
+            let port = default_port_from_network(&self.network);
+            self.qualified = filtered
+                .into_iter()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .choose_multiple(&mut StdRng::from_entropy(), 12)
+                .into_iter()
+                .map(|ip| {
+                    let addr = match ip {
+                        IpAddr::V4(ip) => AddrV2::Ipv4(ip),
+                        IpAddr::V6(ip) => AddrV2::Ipv6(ip),
+                    };
+                    Record::new_from_dns(addr, port)
+                })
+                .collect();
+            let new_peers = all
                 .into_iter()
                 .map(|ip| match ip {
                     IpAddr::V4(ip) => AddrV2::Ipv4(ip),
@@ -407,6 +547,11 @@ impl PeerMap {
                 new_peers.into_iter(),
                 default_port_from_network(&self.network),
             );
+        }
+        while let Some(peer) = self.qualified.pop() {
+            if !connected.contains(&peer.network_addr()) {
+                return Some(peer);
+            }
         }
         // Select a peer to which we're not yet connected
         for _ in 0..NEW_PEER_SELECT_ATTEMPTS {

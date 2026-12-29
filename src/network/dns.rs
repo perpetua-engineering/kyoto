@@ -45,7 +45,10 @@ pub(crate) const DNS_RESOLVER_PORT: u16 = 53;
 
 const SOCKS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub(crate) async fn bootstrap_dns(network: Network, connector: &ConnectionType) -> Vec<IpAddr> {
+pub(crate) async fn bootstrap_dns(
+    network: Network,
+    connector: &ConnectionType,
+) -> (Vec<IpAddr>, Vec<IpAddr>) {
     let seeds = match network {
         Network::Bitcoin => MAINNET_SEEDS.to_vec(),
         Network::Testnet => TESTNET_SEEDS.to_vec(),
@@ -54,6 +57,23 @@ pub(crate) async fn bootstrap_dns(network: Network, connector: &ConnectionType) 
         Network::Testnet4 => TESTNET4_SEEDS.to_vec(),
     };
     let mut ip_addrs: Vec<IpAddr> = vec![];
+    let mut qualified = vec![];
+    if matches!(connector, ConnectionType::ClearNet) {
+        // Retain all seed sources while overlapping up to four resolvers.
+        for chunk in seeds.chunks(4) {
+            let mut jobs = tokio::task::JoinSet::new();
+            for &host in chunk {
+                jobs.spawn(lookup_groups(host));
+            }
+            while let Some(result) = jobs.join_next().await {
+                if let Ok((ips, filtered)) = result {
+                    ip_addrs.extend(ips);
+                    qualified.extend(filtered);
+                }
+            }
+        }
+        return (ip_addrs, qualified);
+    }
     for host in seeds {
         let hosts = match connector {
             ConnectionType::ClearNet => lookup_hostname(host).await,
@@ -61,22 +81,32 @@ pub(crate) async fn bootstrap_dns(network: Network, connector: &ConnectionType) 
         };
         ip_addrs.extend(hosts);
     }
-    ip_addrs
+    (ip_addrs, qualified)
 }
 
 pub(crate) async fn lookup_hostname(host: &str) -> Vec<IpAddr> {
+    lookup_groups(host).await.0
+}
+
+async fn lookup_groups(host: &str) -> (Vec<IpAddr>, Vec<IpAddr>) {
     let hostnames = [
         format!("{host}:{DNS_RESOLVER_PORT}"),
         format!("{}.{host}:{DNS_RESOLVER_PORT}", SERVICE_BITS_PREFIX[0]),
         format!("{}.{host}:{DNS_RESOLVER_PORT}", SERVICE_BITS_PREFIX[1]),
     ];
     let mut ip_addrs = Vec::new();
-    for hostname in hostnames {
+    let mut qualified = Vec::new();
+    for (index, hostname) in hostnames.into_iter().enumerate() {
         if let Ok(peers) = tokio::net::lookup_host(hostname).await {
-            ip_addrs.extend(peers.map(|ip| ip.ip()));
+            for peer in peers {
+                ip_addrs.push(peer.ip());
+                if index > 0 {
+                    qualified.push(peer.ip());
+                }
+            }
         }
     }
-    ip_addrs
+    (ip_addrs, qualified)
 }
 
 async fn lookup_hostname_socks5(proxy: SocketAddr, host: &str) -> Vec<IpAddr> {

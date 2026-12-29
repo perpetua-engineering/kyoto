@@ -55,6 +55,20 @@ enum FilterDownloads {
     Paused,
 }
 
+/// Optional hooks for public filter delivery and transient connection hints.
+pub trait SyncAssist: std::fmt::Debug + Send + Sync {
+    /// Previously responsive endpoints, without priority over validation.
+    fn hints(&self) -> Vec<std::net::SocketAddr>;
+    /// A full node supplied an accepted filter-header message.
+    fn contributor(&self, address: std::net::SocketAddr);
+    /// Return a candidate body, pending work, or None for P2P.
+    fn filter(&self, height: u32) -> std::task::Poll<Option<Vec<u8>>>;
+    /// Discard the source after a rejected body.
+    fn reject(&self);
+    /// Observe the first handshake and header milestones.
+    fn milestone(&self, name: &'static str);
+}
+
 /// A compact block filter node. Nodes download Bitcoin block headers, block filters, and blocks to send relevant events to a client.
 #[derive(Debug)]
 pub struct Node {
@@ -68,6 +82,7 @@ pub struct Node {
     peer_recv: Receiver<PeerThreadMessage>,
     headers_only_sync: bool,
     filter_downloads: FilterDownloads,
+    assist: Option<Arc<dyn SyncAssist>>,
 }
 
 impl Node {
@@ -133,9 +148,16 @@ impl Node {
                 peer_recv: mrx,
                 headers_only_sync,
                 filter_downloads: Default::default(),
+                assist: None,
             },
             client,
         )
+    }
+
+    /// Enable bounded direct connection races and optional basic filter delivery.
+    pub fn assist(&mut self, source: Arc<dyn SyncAssist>) {
+        self.peer_map.prefer(source.hints());
+        self.assist = Some(source);
     }
 
     /// Run the node continuously. Typically run on a separate thread than the underlying application.
@@ -340,12 +362,20 @@ impl Node {
                 connected: live,
                 required,
             });
-            let address = self
-                .peer_map
-                .next_peer()
-                .await
-                .ok_or(NodeError::NoReachablePeers)?;
-            if self.peer_map.dispatch(address).await.is_err() {
+            let connected = if self.assist.is_some() {
+                self.peer_map
+                    .race()
+                    .await
+                    .ok_or(NodeError::NoReachablePeers)?
+            } else {
+                let address = self
+                    .peer_map
+                    .next_peer()
+                    .await
+                    .ok_or(NodeError::NoReachablePeers)?;
+                self.peer_map.dispatch(address).await
+            };
+            if connected.is_err() {
                 self.dialog.send_warning(Warning::ConnectionFailed(
                     ConnectionFailure::CouldNotConnect,
                 ));
@@ -468,9 +498,55 @@ impl Node {
             return None;
         }
         self.filter_downloads = FilterDownloads::Running;
-        Some(MainThreadMessage::GetFilters(
-            self.chain.next_filter_message(),
-        ))
+        let req = self.chain.next_filter_message();
+        let Some(source) = &self.assist else {
+            return Some(MainThreadMessage::GetFilters(req));
+        };
+        source.milestone("commitments");
+        // Use the same in-flight request and peer commitments as P2P.
+        // A bad body cannot advance sync_filter. Resume at the first unchecked height.
+        let Some(end) = self
+            .chain
+            .header_chain
+            .height_of_hash_canonical_only(req.stop_hash)
+        else {
+            return Some(MainThreadMessage::GetFilters(req));
+        };
+        for height in req.start_height..=end {
+            let filter = match source.filter(height) {
+                std::task::Poll::Ready(Some(bytes)) => bytes,
+                std::task::Poll::Ready(None) => {
+                    return Some(MainThreadMessage::GetFilters(
+                        self.chain.next_filter_message(),
+                    ));
+                }
+                std::task::Poll::Pending => {
+                    self.filter_downloads = FilterDownloads::Paused;
+                    return None;
+                }
+            };
+            let Some(block_hash) = self.chain.header_chain.block_hash_at_height(height) else {
+                return Some(MainThreadMessage::GetFilters(
+                    self.chain.next_filter_message(),
+                ));
+            };
+            if self
+                .chain
+                .sync_filter(CFilter {
+                    filter_type: 0,
+                    block_hash,
+                    filter,
+                })
+                .is_err()
+            {
+                source.reject();
+                return Some(MainThreadMessage::GetFilters(
+                    self.chain.next_filter_message(),
+                ));
+            }
+        }
+        self.filter_downloads = FilterDownloads::Paused;
+        None
     }
 
     // We accepted a handshake with a peer but we may disconnect if they do not support CBF
@@ -499,6 +575,9 @@ impl Node {
                     return Ok(MainThreadMessage::Disconnect);
                 }
             }
+        }
+        if let Some(source) = &self.assist {
+            source.milestone("handshake");
         }
         self.peer_map.tried(nonce).await;
         // First we signal for ADDRV2 support
@@ -550,6 +629,9 @@ impl Node {
                 HeaderSyncEffect::Empty => {
                     if self.state == NodeState::Behind {
                         self.state = NodeState::HeadersSynced;
+                        if let Some(source) = &self.assist {
+                            source.milestone("headers");
+                        }
                         self.peer_map
                             .send_message(peer_id, MainThreadMessage::SendHeaders);
                     }
@@ -579,7 +661,16 @@ impl Node {
         peer_id: PeerId,
         cf_headers: CFHeaders,
     ) -> Option<MainThreadMessage> {
-        match self.chain.sync_cf_headers(peer_id, cf_headers) {
+        let effect = self.chain.sync_cf_headers(peer_id, cf_headers);
+        if matches!(
+            effect,
+            Ok(CFHeaderChanges::AddedToQueue | CFHeaderChanges::Extended)
+        ) {
+            if let (Some(source), Some(addr)) = (&self.assist, self.peer_map.contributor(peer_id)) {
+                source.contributor(addr);
+            }
+        }
+        match effect {
             Ok(potential_message) => match potential_message {
                 CFHeaderChanges::AddedToQueue => None,
                 CFHeaderChanges::Extended => self.next_stateful_message(),
