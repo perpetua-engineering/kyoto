@@ -231,6 +231,9 @@ impl Node {
                         Some(peer_thread) => {
                             match peer_thread.message {
                                 PeerMessage::Version(version) => {
+                                    if let Ok(height) = u32::try_from(version.start_height) {
+                                        self.dialog.send_info(Info::PeerHeight(height));
+                                    }
                                     self.peer_map.set_services(peer_thread.nonce, version.services);
                                     let response = self.handle_version(peer_thread.nonce, version).await?;
                                     self.peer_map.send_message(peer_thread.nonce, response);

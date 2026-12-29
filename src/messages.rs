@@ -15,6 +15,8 @@ use super::error::FetchBlockError;
 /// Informational messages emitted by a node
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Info {
+    /// Untrusted remote version height, for estimating UI progress only.
+    PeerHeight(u32),
     /// The node was able to successfully complete a version handshake.
     SuccessfulHandshake,
     /// The node is connected to all required peers.
@@ -34,6 +36,7 @@ impl core::fmt::Display for Info {
         match self {
             Info::SuccessfulHandshake => write!(f, "Successful version handshake with a peer"),
             Info::ConnectionsMet => write!(f, "Required connections met"),
+            Info::PeerHeight(height) => write!(f, "Peer height estimate {height}"),
             Info::NewChainHeight(height) => write!(f, "New chain height {height}"),
             Info::CFHeadersAdded(height) => write!(f, "Filter headers added to height {height}"),
             Info::FilterAdded(height) => write!(f, "Filter added at height {height}"),
