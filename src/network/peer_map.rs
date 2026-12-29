@@ -185,14 +185,20 @@ impl PeerMap {
     }
 
     // Race sockets only. A loser never acquires a peer ID or a vote.
-    pub(crate) async fn race(&mut self) -> Option<Result<(), PeerError>> {
+    pub(crate) async fn race(&mut self, source: &dyn crate::node::SyncAssist) -> Option<Result<(), PeerError>> {
+        let ip = |record: &Record| match record.network_addr().0 {
+            AddrV2::Ipv4(ip) => Some(IpAddr::V4(ip)),
+            AddrV2::Ipv6(ip) => Some(IpAddr::V6(ip).to_canonical()),
+            _ => None,
+        };
+        let allowed = |record: &Record| ip(record).is_some_and(|address| !source.excluded(address));
         let mut batch = Vec::new();
         let mut seen = HashSet::new();
         for peer in self.map.values() {
             seen.insert(peer.record.network_addr().0);
         }
         while let Some(record) = self.preferred.pop() {
-            if seen.insert(record.network_addr().0) {
+            if allowed(&record) && seen.insert(record.network_addr().0) {
                 batch.push(record);
             }
             if batch.len() == 3 {
@@ -218,7 +224,7 @@ impl PeerMap {
                     self.db.lock().await.failed(&record);
                     continue;
                 }
-                if seen.insert(addr) {
+                if allowed(&record) && seen.insert(addr) {
                     batch.push(record);
                 }
                 if batch.len() == 3 {
@@ -249,6 +255,9 @@ impl PeerMap {
             match socket {
                 Ok(socket) => {
                     drop(jobs);
+                    if let Some(address) = ip(&record) {
+                        source.connected(address);
+                    }
                     if warm {
                         self.preferred.extend(batch);
                     }

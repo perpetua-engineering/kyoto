@@ -67,6 +67,10 @@ pub trait SyncAssist: std::fmt::Debug + Send + Sync {
     fn reject(&self);
     /// Observe the first handshake and header milestones.
     fn milestone(&self, name: &'static str);
+    /// Addresses stay in memory for the lifetime of a recovery attempt.
+    fn connected(&self, ip: std::net::IpAddr);
+    /// Exclude the previous attempt's endpoints from the replacement quorum.
+    fn excluded(&self, ip: std::net::IpAddr) -> bool;
     /// Metadata only. Peer numbers are scoped to the current node.
     fn filter_event(&self, kind: &'static str, peer: Option<u32>, range: Option<(u32, u32)>,
                     received: Option<u32>, failure: Option<String>);
@@ -400,9 +404,9 @@ impl Node {
                 connected: live,
                 required,
             });
-            let connected = if self.assist.is_some() {
+            let connected = if let Some(source) = &self.assist {
                 self.peer_map
-                    .race()
+                    .race(source.as_ref())
                     .await
                     .ok_or(NodeError::NoReachablePeers)?
             } else {
@@ -718,6 +722,11 @@ impl Node {
                 CFHeaderChanges::AddedToQueue => None,
                 CFHeaderChanges::Extended => self.next_stateful_message(),
                 CFHeaderChanges::Conflict => {
+                    if let Some(source) = &self.assist {
+                        source.filter_event("headers", Some(peer_id.0), range,
+                            self.chain.header_chain.height_of_hash_canonical_only(stop),
+                            Some("ConflictingFilterHeaders".into()));
+                    }
                     self.dialog.send_warning(Warning::PeerMisbehaved(
                         Misbehavior::ConflictingFilterHeaders,
                     ));
