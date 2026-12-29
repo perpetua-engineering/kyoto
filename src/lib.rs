@@ -146,14 +146,21 @@ impl From<FilterType> for u8 {
 /// A compact block filter with associated height.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedFilter {
+    expected: bitcoin::bip158::FilterHash,
     height: u32,
     header: Header,
     filter: Filter,
 }
 
 impl IndexedFilter {
-    fn new(height: u32, header: Header, filter: Filter) -> Self {
+    /// Return the commitment from the agreed compact filter header batch.
+    pub fn expected_filter_hash(&self) -> bitcoin::bip158::FilterHash {
+        self.expected
+    }
+
+    fn new(height: u32, header: Header, filter: Filter, expected: bitcoin::bip158::FilterHash) -> Self {
         Self {
+            expected,
             height,
             header,
             filter,

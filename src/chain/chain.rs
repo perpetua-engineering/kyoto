@@ -306,16 +306,17 @@ impl Chain {
             .header_chain
             .filter_commitment(filter_message.block_hash);
         // Disallow any filter that we do not have a block hash for
-        match expected_filter_hash {
+        let expected = match expected_filter_hash {
             Some(ref_hash) => {
                 if filter.filter_hash().ne(&ref_hash.filter_hash) {
                     return Err(CFilterSyncError::MisalignedFilterHash);
                 }
+                ref_hash.filter_hash
             }
             None => {
                 return Err(CFilterSyncError::UnknownFilterHash);
             }
-        }
+        };
         let Some(height) = self
             .header_chain
             .height_of_hash_canonical_only(filter_message.block_hash)
@@ -343,7 +344,7 @@ impl Chain {
         }
         request.next_height = height + 1;
         let was_last_in_batch = height.eq(&request.stop_height);
-        let indexed_filter = IndexedFilter::new(height, header, filter);
+        let indexed_filter = IndexedFilter::new(height, header, filter, expected);
         self.dialog.send_event(Event::IndexedFilter(indexed_filter));
         self.header_chain.check_filter(filter_message.block_hash);
         self.dialog.send_info(Info::FilterAdded(height));
