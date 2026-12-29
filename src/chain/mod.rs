@@ -273,6 +273,7 @@ impl FilterHeaderAgreements {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CFHeaderChanges {
     AddedToQueue,
+    RetryUncached,
     Extended,
     // Unfortunately, auditing each peer by reconstruction the filter would be costly in network
     // and compute. Instead it is easier to disconnect from all peers and try again.
@@ -483,4 +484,10 @@ mod tests {
         let now = block_subsidy(902_000);
         assert_eq!(now, Amount::from_btc(3.125).unwrap());
     }
+}
+
+/// Optional, untrusted public basic-filter storage. Only called on quorum.
+pub trait CommitmentWriter: std::fmt::Debug + Send + Sync {
+    /// Record an installed batch and its predecessor, in canonical order.
+    fn record(&mut self, start: u32, previous: FilterHeader, hashes: &[FilterHash]);
 }

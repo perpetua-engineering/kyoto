@@ -196,6 +196,30 @@ impl Node {
         )
     }
 
+    /// Stage a basic-filter prefix only on the reconstructed chain. No
+    /// commitment is installed until a fresh successor quorum authenticates it.
+    pub fn stage_commitments(
+        &mut self,
+        writer: Box<dyn crate::chain::CommitmentWriter>,
+        first: u32,
+        previous: bitcoin::FilterHeader,
+        hashes: Vec<bitcoin::FilterHash>,
+    ) {
+        self.chain.writer = Some(writer);
+        let Some(last) = first.checked_add(hashes.len() as u32).and_then(|v| v.checked_sub(1)) else {
+            return;
+        };
+        let tree = &self.chain.header_chain;
+        if hashes.is_empty() || last >= tree.height() {
+            return;
+        }
+        if let Some(stop_hash) = tree.block_hash_at_height(last) {
+            self.chain.candidate = Some((first, CFHeaders {
+                filter_type: 0, stop_hash, previous_filter_header: previous, filter_hashes: hashes,
+            }));
+        }
+    }
+
     /// Enable bounded direct connection races and optional basic filter delivery.
     pub fn assist(&mut self, source: Arc<dyn SyncAssist>) {
         self.peer_map.prefer(source.hints());
@@ -723,7 +747,7 @@ impl Node {
         match effect {
             Ok(potential_message) => match potential_message {
                 CFHeaderChanges::AddedToQueue => None,
-                CFHeaderChanges::Extended => self.next_stateful_message(),
+                CFHeaderChanges::Extended | CFHeaderChanges::RetryUncached => self.next_stateful_message(),
                 CFHeaderChanges::Conflict => {
                     if let Some(source) = &self.assist {
                         source.filter_event("headers", Some(peer_id.0), range,

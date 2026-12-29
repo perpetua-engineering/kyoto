@@ -23,6 +23,8 @@ pub(crate) const FILTER_BATCH_SIZE: u32 = 999;
 pub(crate) struct Chain {
     pub(crate) header_chain: BlockTree,
     request_state: FilterRequestState,
+    pub(crate) writer: Option<Box<dyn super::CommitmentWriter>>,
+    pub(crate) candidate: Option<(u32, CFHeaders)>,
     network: Network,
     dialog: Arc<Dialog>,
     filter_type: FilterType,
@@ -43,6 +45,8 @@ impl Chain {
         Chain {
             header_chain,
             request_state: FilterRequestState::new(quorum_required),
+            writer: None,
+            candidate: None,
             network,
             dialog,
             filter_type,
@@ -107,6 +111,8 @@ impl Chain {
                         .into_iter()
                         .map(|header| header.block_hash())
                         .collect::<Vec<BlockHash>>();
+                    self.candidate = None;
+                    self.writer = None;
                     self.clear_compact_filter_queue();
                     let disconnected_event = Event::ChainUpdate(BlockHeaderChanges::Reorganized {
                         accepted,
@@ -152,6 +158,11 @@ impl Chain {
         peer_id: PeerId,
         cf_headers: CFHeaders,
     ) -> Result<CFHeaderChanges, CFHeaderSyncError> {
+        // CFHeaderBatch omits the wire type. Only a response to the
+        // requested filter type can vote for a batch or a staged prefix.
+        if cf_headers.filter_type != u8::from(self.filter_type) {
+            return Err(CFHeaderSyncError::UnexpectedCFHeaderMessage);
+        }
         let batch: CFHeaderBatch = cf_headers.into();
         let request = self
             .request_state
@@ -218,7 +229,43 @@ impl Chain {
             .agreement_state
             .enough_agree(&agreeing_peers)
         {
+            // Only the ordinary, distinct-peer agreement above may
+            // authenticate the local prefix. Bind the entire rolling chain
+            // to the successor's previous header before installing any row.
+            if let Some((first, cached)) = self.candidate.take() {
+                let end = first.checked_add(cached.filter_hashes.len() as u32);
+                let digest = cached.filter_hashes.iter()
+                    .fold(cached.previous_filter_header, |prev, hash| hash.filter_header(&prev));
+                if end != Some(request.start_height)
+                    || self.header_chain.height_of_hash_canonical_only(cached.stop_hash)
+                        != request.start_height.checked_sub(1)
+                    || self.header_chain.height_of_hash_canonical_only(batch.stop_hash())
+                        != Some(height_of_stop_hash)
+                    || digest != *batch.prev_header()
+                {
+                    // Neither a peer fault nor wallet corruption. Retry from
+                    // the original coverage boundary with no cached vote.
+                    self.clear_compact_filter_queue();
+                    return Ok(CFHeaderChanges::RetryUncached);
+                }
+                // Walk the authenticated branch forwards without allocating
+                // a second full-chain vector of FilterCommitments.
+                let mut header = cached.previous_filter_header;
+                for (height, filter_hash) in (first..request.start_height).zip(cached.filter_hashes) {
+                    let block = self.header_chain.block_hash_at_height(height)
+                        .ok_or(CFHeaderSyncError::UnknownStophash)?;
+                    header = filter_hash.filter_header(&header);
+                    self.header_chain.set_commitment(super::FilterCommitment { header, filter_hash }, block);
+                }
+            }
+            let record = self.writer.as_ref().map(|_| (
+                *batch.prev_header(),
+                batch.inner.iter().map(|c| c.filter_hash).collect::<Vec<_>>(),
+            ));
             self.push_cf_header_batch(batch, request.stop_hash);
+            if let (Some(writer), Some((previous, hashes))) = (&mut self.writer, record) {
+                writer.record(request.start_height, previous, &hashes);
+            }
             self.dialog
                 .send_info(Info::CFHeadersAdded(height_of_stop_hash));
             Ok(CFHeaderChanges::Extended)
@@ -262,6 +309,14 @@ impl Chain {
             }
             _ => None,
         };
+        let mut start_height = start_height;
+        if let Some((first, cached)) = &self.candidate {
+            if *first == start_height && prev_header.is_none() {
+                start_height += cached.filter_hashes.len() as u32;
+            } else {
+                self.candidate = None;
+            }
+        }
         let stop_hash = self
             .header_chain
             .block_hash_at_height(start_height + CF_HEADER_BATCH_SIZE)
