@@ -86,6 +86,39 @@ pub struct Node {
 }
 
 impl Node {
+    /// Before starting the node, bind prior filter coverage to an exact block
+    /// in the restored snapshot. New headers above that block remain unchecked.
+    /// Reject snapshots that failed to reconstruct the expected canonical tip.
+    pub fn resume_snapshot(&mut self, through: Checkpoint, tip: Checkpoint) -> bool {
+        let tree = &mut self.chain.header_chain;
+        if tree.height() != tip.height()
+            || tree.tip_hash() != tip.block_hash()
+            || tree.block_hash_at_height(through.height()) != Some(through.block_hash())
+        {
+            return false;
+        }
+        tree.assume_checked_to(through.height());
+        true
+    }
+
+    /// Replay one contiguous forward batch before run(), through the same
+    /// chain checks as peer delivery. Discard the node on any failure.
+    /// This never assumes a filter or changes the peer requirement.
+    pub fn extend_cached_headers(&mut self, headers: Vec<Header>, end: Checkpoint) -> bool {
+        let tree = &self.chain.header_chain;
+        if headers.is_empty()
+            || headers.len() > 2_000
+            || headers[0].prev_blockhash != tree.tip_hash()
+            || tree.height().checked_add(headers.len() as u32) != Some(end.height())
+            || headers.last().map(Header::block_hash) != Some(end.block_hash())
+        {
+            return false;
+        }
+        matches!(self.chain.sync_chain(headers), Ok(HeaderSyncEffect::Added))
+            && self.chain.header_chain.height() == end.height()
+            && self.chain.header_chain.tip_hash() == end.block_hash()
+    }
+
     pub(crate) fn new(network: Network, config: Config) -> (Self, Client) {
         let Config {
             required_peers,
