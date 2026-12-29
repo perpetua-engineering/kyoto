@@ -772,6 +772,12 @@ impl Node {
             Ok(potential_message) => {
                 let FilterCheck { was_last_in_batch } = potential_message;
                 if was_last_in_batch && !self.chain.is_filters_synced() {
+                    // A new tip can invalidate the download phase while the
+                    // previous batch is in flight. Let the responding peer
+                    // supply headers or commitments before requesting bodies.
+                    if self.state != NodeState::FilterHeadersSynced {
+                        return self.next_stateful_message();
+                    }
                     return self.next_filter_request();
                 }
                 None
