@@ -67,6 +67,9 @@ pub trait SyncAssist: std::fmt::Debug + Send + Sync {
     fn reject(&self);
     /// Observe the first handshake and header milestones.
     fn milestone(&self, name: &'static str);
+    /// Metadata only. Peer numbers are scoped to the current node.
+    fn filter_event(&self, kind: &'static str, peer: Option<u32>, range: Option<(u32, u32)>,
+                    received: Option<u32>, failure: Option<String>);
 }
 
 /// A compact block filter node. Nodes download Bitcoin block headers, block filters, and blocks to send relevant events to a client.
@@ -83,6 +86,7 @@ pub struct Node {
     headers_only_sync: bool,
     filter_downloads: FilterDownloads,
     assist: Option<Arc<dyn SyncAssist>>,
+    filter_responder: Option<PeerId>,
 }
 
 impl Node {
@@ -182,6 +186,7 @@ impl Node {
                 headers_only_sync,
                 filter_downloads: Default::default(),
                 assist: None,
+                filter_responder: None,
             },
             client,
         )
@@ -525,6 +530,14 @@ impl Node {
         None
     }
 
+    fn request_peer_filters(&mut self) -> MainThreadMessage {
+        let request = self.chain.next_filter_message();
+        if let Some(source) = &self.assist {
+            source.filter_event("request", None, self.chain.filter_range(), None, None);
+        }
+        MainThreadMessage::GetFilters(request)
+    }
+
     fn next_filter_request(&mut self) -> Option<MainThreadMessage> {
         if !self.dialog.can_fit_filter_batch() {
             self.filter_downloads = FilterDownloads::Paused;
@@ -549,9 +562,7 @@ impl Node {
             let filter = match source.filter(height) {
                 std::task::Poll::Ready(Some(bytes)) => bytes,
                 std::task::Poll::Ready(None) => {
-                    return Some(MainThreadMessage::GetFilters(
-                        self.chain.next_filter_message(),
-                    ));
+                    return Some(self.request_peer_filters());
                 }
                 std::task::Poll::Pending => {
                     self.filter_downloads = FilterDownloads::Paused;
@@ -559,23 +570,16 @@ impl Node {
                 }
             };
             let Some(block_hash) = self.chain.header_chain.block_hash_at_height(height) else {
-                return Some(MainThreadMessage::GetFilters(
-                    self.chain.next_filter_message(),
-                ));
+                return Some(self.request_peer_filters());
             };
-            if self
-                .chain
-                .sync_filter(CFilter {
+            if let Err(error) = self.chain.sync_filter(CFilter {
                     filter_type: 0,
                     block_hash,
                     filter,
-                })
-                .is_err()
-            {
+                }) {
+                source.filter_event("mirror", None, self.chain.filter_range(), Some(height), Some(format!("{error:?}")));
                 source.reject();
-                return Some(MainThreadMessage::GetFilters(
-                    self.chain.next_filter_message(),
-                ));
+                return Some(self.request_peer_filters());
             }
         }
         self.filter_downloads = FilterDownloads::Paused;
@@ -694,7 +698,13 @@ impl Node {
         peer_id: PeerId,
         cf_headers: CFHeaders,
     ) -> Option<MainThreadMessage> {
+        let range = self.chain.commitment_range();
+        let stop = cf_headers.stop_hash;
         let effect = self.chain.sync_cf_headers(peer_id, cf_headers);
+        if let (Some(source), Err(error)) = (&self.assist, &effect) {
+            source.filter_event("headers", Some(peer_id.0), range,
+                self.chain.header_chain.height_of_hash_canonical_only(stop), Some(format!("{error:?}")));
+        }
         if matches!(
             effect,
             Ok(CFHeaderChanges::AddedToQueue | CFHeaderChanges::Extended)
@@ -735,7 +745,18 @@ impl Node {
         peer_id: PeerId,
         filter: CFilter,
     ) -> Option<MainThreadMessage> {
-        match self.chain.sync_filter(filter) {
+        let block = filter.block_hash;
+        let range = self.chain.filter_range();
+        let result = self.chain.sync_filter(filter);
+        if let Some(source) = &self.assist {
+            if result.is_err() || self.filter_responder != Some(peer_id) {
+                source.filter_event("peer", Some(peer_id.0), range,
+                    self.chain.header_chain.height_of_hash_canonical_only(block),
+                    result.as_ref().err().map(|error| format!("{error:?}")));
+            }
+        }
+        self.filter_responder = Some(peer_id);
+        match result {
             Ok(potential_message) => {
                 let FilterCheck { was_last_in_batch } = potential_message;
                 if was_last_in_batch && !self.chain.is_filters_synced() {

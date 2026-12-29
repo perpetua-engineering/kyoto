@@ -351,6 +351,15 @@ impl Chain {
         Ok(FilterCheck { was_last_in_batch })
     }
 
+    pub(crate) fn filter_range(&self) -> Option<(u32, u32)> {
+        self.request_state.last_filter_request.map(|r| (r.next_height, r.stop_height))
+    }
+
+    pub(crate) fn commitment_range(&self) -> Option<(u32, u32)> {
+        let r = self.request_state.last_filter_header_request?;
+        Some((r.start_height, self.header_chain.height_of_hash_canonical_only(r.stop_hash)?))
+    }
+
     // Next filter message, if there is one
     pub(crate) fn next_filter_message(&mut self) -> GetCFilters {
         let tip = self.header_chain.height();
